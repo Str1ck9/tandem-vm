@@ -89,6 +89,15 @@ public enum CommandAccess: String, Codable, CaseIterable, Sendable {
     /// The Mac's user and AI tools connected through `tandem mcp`.
     case macUserAndAI
 
+    /// Wider access has the higher rank.
+    public var rank: Int {
+        switch self {
+        case .off: return 0
+        case .macUser: return 1
+        case .macUserAndAI: return 2
+        }
+    }
+
     public var label: String {
         switch self {
         case .off: return "Nobody"
@@ -455,8 +464,9 @@ public enum SharingEdit {
     /// nor hand a guest the Mac user's secrets: it may share folders inside the home folder (not the home
     /// folder itself, not ~/Library, nothing hidden such as ~/.ssh) or on an external volume, and never
     /// Tandem's own library, where the VMs' settings (and so their permissions) are kept. Links are
-    /// followed first, so a link to a refused place is refused too.
-    public static func aiShareRefusal(path: String, home: URL, libraryRoot: URL) -> String? {
+    /// followed first, so a link to a refused place is refused too. `protected` lists the other places
+    /// that hold virtual machines (see `VMLibrary.protectedLocations`): the same rule as the library.
+    public static func aiShareRefusal(path: String, home: URL, libraryRoot: URL, protected: [URL] = []) -> String? {
         func real(_ url: URL) -> [String] {
             url.standardizedFileURL.resolvingSymlinksInPath().pathComponents.filter { $0 != "/" }
         }
@@ -468,6 +478,13 @@ public enum SharingEdit {
         if starts(target, with: library) || starts(library, with: target) {
             return "AI tools cannot share Tandem’s own library, or a folder that contains it."
         }
+        // The folder the person chose for virtual machines, and every VM kept elsewhere. A guest that could
+        // read them would see other VMs' disks; one that could write them could change its own permissions.
+        for place in protected.map(real) where !place.isEmpty {
+            if starts(target, with: place) || starts(place, with: target) {
+                return "AI tools cannot share a folder that holds virtual machines, anything inside one, or a folder that contains one."
+            }
+        }
         if starts(target, with: homeParts) {
             let below = Array(target.dropFirst(homeParts.count))
             guard let first = below.first else { return "AI tools cannot share the whole home folder." }
@@ -477,6 +494,30 @@ public enum SharingEdit {
         }
         if target.count >= 2, target[0] == "Volumes", !target.dropFirst().contains(where: { $0.hasPrefix(".") }) { return nil }
         return "AI tools can share folders inside the home folder or on an external disk only."
+    }
+
+    /// `wanted`, with the AI level and command access held at what `current` allows wherever `wanted` would
+    /// widen them, and a note for each thing held back. For tools that change the files without the app
+    /// (`vmctl`), which cannot ask the person at the Mac to approve wider access.
+    public static func withoutWideningAccess(_ wanted: SharingProfile, current: SharingProfile) -> (profile: SharingProfile, notes: [String]) {
+        var profile = wanted
+        var notes: [String] = []
+        let how = "Change it in Tandem (Configure > Options > Sharing) or with `tandem sharing`, which asks for approval in Tandem."
+        if wanted.aiTier > current.aiTier {
+            profile.aiTier = current.aiTier
+            notes.append("The AI level stays \(current.aiTier.label): raising it to \(wanted.aiTier.label) needs approval. \(how)")
+        }
+        if wanted.commands.rank > current.commands.rank {
+            profile.commands = current.commands
+            notes.append("Commands from the Mac stay “\(current.commands.label)”: allowing “\(wanted.commands.label)” needs approval. \(how)")
+        }
+        return (profile, notes)
+    }
+
+    /// The path with every link followed. An AI tool's share is stored this way, so the folder that was
+    /// checked is the folder that is shared: a link changed afterwards cannot point the share elsewhere.
+    public static func resolvedPath(_ path: String) -> String {
+        URL(fileURLWithPath: path).standardizedFileURL.resolvingSymlinksInPath().path
     }
 
     /// Removes the folders that match a name or a path. Returns how many went.

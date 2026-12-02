@@ -291,6 +291,34 @@ fn background_loop(client: &Client, last_clipboard: &Mutex<Option<String>>) {
     }
 }
 
+/// Runs work for the guest's desktop (program list, icons, window actions). In a Linux guest it runs
+/// on one thread behind the event loop, in the order it was asked for: the host asks for one icon at a
+/// time and expects each answer before the next, and the clipboard, display size and shutdown must not
+/// wait for a slow or stuck desktop. Elsewhere it runs at once, on the event loop, as it always has.
+fn desktop_work(job: impl FnOnce() + Send + 'static) {
+    if !cfg!(target_os = "linux") { return job(); }
+    type Job = Box<dyn FnOnce() + Send>;
+    static QUEUE: Mutex<Option<std::sync::mpsc::Sender<Job>>> = Mutex::new(None);
+    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    let sender = queue.get_or_insert_with(|| {
+        let (sender, receiver) = std::sync::mpsc::channel::<Job>();
+        std::thread::spawn(move || for job in receiver { job(); });
+        sender
+    });
+    let _ = sender.send(Box::new(job));
+}
+
+/// A picture file's bytes when it is a regular file of at most `limit` bytes; the size is checked
+/// before anything is read, as the path can be one a guest's user chose.
+fn read_small_file(path: &str, limit: u64) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > limit { return None; }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path).ok()?.take(limit + 1).read_to_end(&mut bytes).ok()?;
+    (bytes.len() as u64 <= limit).then_some(bytes)
+}
+
 /// Ids of the programs last listed for the host; `PROGRAM_LAUNCH` accepts only these.
 static KNOWN_PROGRAMS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
@@ -331,7 +359,7 @@ fn send_program_info(client: &Client, id: &str) {
     let json = info.to_json(id);
     // A store app's icon is a picture file; its bytes go along as they are (the host can read PNG).
     let logo = if info.logo.is_empty() { Vec::new() } else {
-        std::fs::read(&info.logo).ok().filter(|bytes| bytes.len() <= 1024 * 1024).unwrap_or_default()
+        read_small_file(&info.logo, 1024 * 1024).unwrap_or_default()
     };
     let _ = client.call(op::PROGRAM_INFO, vec![], vec![Buffer::input(json.as_bytes()), Buffer::input(&logo)], CALL_TIMEOUT);
 }
@@ -510,23 +538,43 @@ fn event_loop(client: &Arc<Client>, last_clipboard: &Mutex<Option<String>>, watc
                 }
             }
             event::WINDOW_WATCH => watching.store(reply.u32_at(4).unwrap_or(0) == 1, Ordering::Relaxed),
+            // The four below talk to the guest's desktop. In a Linux guest that means reading files its
+            // users wrote and waiting for an X server, either of which can take seconds or stall, so
+            // they run behind the event loop there (see `desktop_work`).
             event::WINDOW_ACTION => {
                 let data = reply.output(0);
                 if data.len() >= 8 {
                     let id = u64::from_le_bytes(data[..8].try_into().unwrap());
-                    if let Err(e) = platform::window_action(id, reply.u32_at(4).unwrap_or(0)) {
-                        log(client, 2, &format!("window action failed: {e}"));
-                    }
+                    let (client, action) = (client.clone(), reply.u32_at(4).unwrap_or(0));
+                    desktop_work(move || {
+                        if let Err(e) = platform::window_action(id, action) {
+                            log(&client, 2, &format!("window action failed: {e}"));
+                        }
+                    });
                 }
             }
-            event::ICON_REQUEST => send_icon(client, reply.u32_at(4).unwrap_or(0), reply.u32_at(8).unwrap_or(0), reply.output(0)),
-            event::PROGRAMS_REQUEST => send_programs(client),
+            event::ICON_REQUEST => {
+                let (client, kind, size, key) = (client.clone(), reply.u32_at(4).unwrap_or(0), reply.u32_at(8).unwrap_or(0), reply.output(0).to_vec());
+                desktop_work(move || send_icon(&client, kind, size, &key));
+            }
+            event::PROGRAMS_REQUEST => {
+                let client = client.clone();
+                desktop_work(move || send_programs(&client));
+            }
             event::PROGRAM_LAUNCH => {
                 let id = String::from_utf8_lossy(reply.output(0)).into_owned();
-                // Only what this agent itself listed can be started: the host cannot name arbitrary commands.
-                let known = KNOWN_PROGRAMS.lock().unwrap().iter().any(|p| *p == id);
-                let result = if known { platform::launch_program(&id) } else { Err("it is not in the program list".into()) };
-                if let Err(e) = result { log(client, 2, &format!("could not start “{id}”: {e}")); }
+                let client = client.clone();
+                // Checked in turn with the program list requests, so a start right after a list sees that list.
+                desktop_work(move || {
+                    // Only what this agent itself listed can be started: the host cannot name arbitrary commands.
+                    let known = KNOWN_PROGRAMS.lock().unwrap().iter().any(|p| *p == id);
+                    if !known { return log(&client, 2, &format!("could not start “{id}”: it is not in the program list")); }
+                    let launch = move || {
+                        if let Err(e) = platform::launch_program(&id) { log(&client, 2, &format!("could not start “{id}”: {e}")); }
+                    };
+                    // A Linux guest waits up to 15 s for someone to sign in; icons and window actions go on meanwhile.
+                    if cfg!(target_os = "linux") { std::thread::spawn(launch); } else { launch(); }
+                });
             }
             // Both take seconds (a program is started; the registry is read), so neither holds up the events behind it.
             event::DOCUMENT_OPEN => {

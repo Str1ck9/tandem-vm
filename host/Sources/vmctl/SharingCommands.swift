@@ -59,8 +59,12 @@ func cmdSharing(_ args: Args) throws {
     var profile = bundle.config.sharing
     if let name = args.options["preset"] {
         guard let preset = SharingProfile.Preset(rawValue: name) else { fail("--preset must be restricted or default") }
-        // A preset replaces everything, the folder list included: "default" shares nothing either.
-        profile = preset.profile
+        // A preset replaces everything, the folder list included: "default" shares nothing either. It never
+        // widens who may use the VM, though (the AI level, commands from the Mac): that is approved in the
+        // app, where the person at the Mac is asked, and vmctl cannot ask anyone.
+        let kept = SharingEdit.withoutWideningAccess(preset.profile, current: profile)
+        profile = kept.profile
+        for note in kept.notes { FileHandle.standardError.write(Data((note + "\n").utf8)) }
     }
     let temporary = args.flags.contains("temporary")
     let clipboard = args.options["clipboard"].map(clipboardChoice)

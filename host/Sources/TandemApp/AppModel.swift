@@ -117,7 +117,7 @@ final class VMSession: ObservableObject, Identifiable {
                 self?.adjustGuestScale()
             }
         }
-        link.onDisconnect = { [weak self] in Task { @MainActor in self?.agent = nil; self?.exitSeamless(); self?.forgetIconRequests() } }
+        link.onDisconnect = { [weak self] in Task { @MainActor in self?.agent = nil; self?.exitSeamless(); self?.forgetIconRequests(); self?.forgetGuestScale() } }
         link.onProgramList = { [weak self] programs in Task { @MainActor in self?.programsArrived(programs) } }
         link.onIcon = { [weak self] icon in Task { @MainActor in self?.iconArrived(icon) } }
         link.onProgramInfo = { [launches] info, logo in launches.programInfoArrived(info, logo: logo) }
@@ -190,6 +190,8 @@ final class VMSession: ObservableObject, Identifiable {
         defer { behaviorAgentConnected() }
         agent = hello
         configuredSizeRequested = false
+        // A new session of the guest tools: Windows is back at its own scale, so Tandem's is asked for again.
+        forgetGuestScale()
         resetCloneIdentityIfNeeded(capabilities: hello.capabilities)
         // The guest tools answering is the sign that an unattended install has reached the desktop.
         // Only Windows needs the restart that follows: its display driver applies from the next start.
@@ -335,6 +337,7 @@ final class VMSession: ObservableObject, Identifiable {
             screen = nil
             agent = nil
             guestInfo = nil
+            forgetGuestScale()
             link.detach()
             sharedFolders.stop()
             publisher.stop()
@@ -437,6 +440,8 @@ final class VMSession: ObservableObject, Identifiable {
     /// to match a Retina-sized screen (nil: none asked for). See `adjustGuestScale`.
     var viewPointSize: CGSize?
     var retinaScaleRequested: Int?
+    /// The Mac window that shows this VM's screen, for its pixel density (`displayBackingScale`).
+    weak var displayWindow: NSWindow?
     var retinaScaleTask: Task<Void, Never>?
     /// True while the guest's work area is limited to the main display; leaving the mode puts it back.
     private var workAreaForSeamless = false
@@ -866,7 +871,7 @@ final class VMSession: ObservableObject, Identifiable {
         if seamless == nil && !inPixels { viewPointSize = size }
         guard config.display.dynamicResize, let screen, let agent, agent.capabilities & 4 != 0, state == .running else { return }
         if config.guestOS == .windows11arm && config.display.virtioGPU != true { return }
-        let factor = !inPixels && config.display.useRetinaResolution ? Self.windowBackingScale : 1
+        let factor = !inPixels && config.display.useRetinaResolution ? displayBackingScale : 1
         // Even numbers, within what the display device accepts.
         let (width, height) = GuestDisplayScale.guestPixels(forPoints: Double(size.width), Double(size.height), factor: Double(factor))
         if !inPixels { adjustGuestScale(after: 2.4) }

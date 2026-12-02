@@ -1,7 +1,27 @@
-# Tandem 0.8.0
+# Tandem 0.8.1
 
 Windows, Linux and macOS virtual machines on Apple silicon Macs. Still **early software**: expect rough edges, and do not keep
 the only copy of anything important in a VM yet.
+
+## Fixed in 0.8.1
+
+A second code review of 0.8.0. No new features; the Windows guest tools are unchanged.
+
+- **AI permissions**: raising a VM's AI level, widening its allowed commands, or removing or moving its baseline snapshot from the
+  `tandem` command now asks in the app first (default "Don't Allow", refused after 60 seconds). AI tools can no longer share the
+  folder that holds the VMs or a VM's own bundle. The activity log has a size limit per entry and keeps five old files. Waits are
+  limited to 10 minutes. Reverting a snapshot keeps the VM's present sharing settings. A VM set to Off is hidden from AI tools.
+- **Linux guest tools**: "Send to Mac" and dropped files are written as the signed-in user and no longer follow links; file and
+  icon reads have size limits; window actions and the program list no longer hold up the clipboard and other messages; the
+  signed-in user comes from the active local session.
+- **Network changes while a VM runs**: a change keeps the VM's present sharing rules; an unplugged cable stays unplugged after a
+  restart; two forwards to the same Mac port are refused; removing a forward closes it.
+- **Windows display scale**: the scale follows the screen the VM's own window is on, is forgotten when the guest tools reconnect,
+  and never leaves a desktop narrower than 1024 points.
+- A damaged VM list is set aside as a `.corrupt` copy instead of being overwritten.
+
+These fixes passed the automated tests; the approval prompt, the Linux fixes and the live network fixes have had little hands-on
+testing yet. Known and still open: a program that can already edit files in your account can change a VM's settings file directly.
 
 ## New in 0.8.0
 
@@ -38,7 +58,7 @@ the only copy of anything important in a VM yet.
 
 This build is signed with a Developer ID and notarised by Apple. Open the `.dmg`, drag **Tandem** to **Applications** and
 open it. macOS asks once whether you want to open an app downloaded from the Internet: click **Open**. If you are upgrading
-from 0.7.0, replace the app, open it, and use Settings > Network > Restart Helper.
+from an earlier version, replace the app, open it, and use Settings > Network > Restart Helper.
 
 Features that need the helper (bridged networking, USB drives, Windows shared folders) ask you to install it from the
 Welcome window or Settings > Network, to allow it in System Settings > General > Login Items, and to give **Tandem** Full Disk
@@ -49,7 +69,7 @@ Access (for USB drives).
 The SHA-256 checksum is in the release description and in the `.sha256` file next to the image:
 
 ```sh
-shasum -a 256 -c Tandem-0.8.0-arm64.dmg.sha256
+shasum -a 256 -c Tandem-0.8.1-arm64.dmg.sha256
 ```
 
 ## Build it yourself

@@ -343,9 +343,12 @@ extension QEMUEngine {
     /// They open again at the next start, if allowed then. Returns how many were closed.
     @discardableResult
     public func closeInboundForwards() async -> Int {
+        // Through the live applier when there is one, so that it knows the forwards are gone and a later
+        // save of the same forwards opens them again.
+        if let live = networkLive { return await live.closeInbound(servicePorts: Array(serviceBackends.values)) }
         guard let qmp = controlChannel else { return 0 }
         // What this run was started with, not what the configuration says now.
-        let ports = (liveNetwork ?? bundle.config.network).portForwards.map(\.hostPort) + serviceBackends.values
+        let ports = bundle.config.network.portForwards.map(\.hostPort) + serviceBackends.values
         var closed = 0
         for port in ports {
             let reply = try? await qmp.execute("human-monitor-command", arguments: ["command-line": "hostfwd_remove net0 tcp:127.0.0.1:\(port)"])

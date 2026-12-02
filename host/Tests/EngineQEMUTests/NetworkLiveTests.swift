@@ -61,10 +61,10 @@ final class NetworkLiveTests: XCTestCase {
 
     @MainActor
     private func applier(_ start: NetworkConfig, monitor: RecordingMonitor, bridges: [FakeBridge] = [], servicePort: Int? = nil,
-                         bridge: FakeBridge? = nil) -> (NetworkLiveApplier, BridgeFactory) {
+                         bridge: FakeBridge? = nil, serviceBackends: [Int: Int] = [:]) -> (NetworkLiveApplier, BridgeFactory) {
         let factory = BridgeFactory(bridges)
         let a = NetworkLiveApplier(monitor: monitor, current: start, bridge: bridge, localSocket: "/tmp/tandem-test-net.sock",
-                                   hostServicePort: { servicePort }, serviceBackends: { [:] }, openBridge: { _ in try factory.next() })
+                                   hostServicePort: { servicePort }, serviceBackends: { serviceBackends }, openBridge: { _ in try factory.next() })
         return (a, factory)
     }
 
@@ -167,6 +167,94 @@ final class NetworkLiveTests: XCTestCase {
         XCTAssertEqual(a.current.mode, .nat)
     }
 
+    // MARK: Review fixes of 2 December 2026
+
+    /// A cable saved unplugged: QEMU starts with it plugged in, so the first apply must unplug it.
+    @MainActor
+    func testACableSavedUnpluggedIsUnpluggedAtStart() async {
+        let saved = net(forwards: [(2222, 22)], cable: false)
+        XCTAssertEqual(QEMUNetworkLive.plan(from: QEMUNetworkLive.stateAtStart(saved), to: saved, canSwapBackend: true).steps, [.setCable(false)])
+        XCTAssertTrue(QEMUNetworkLive.plan(from: QEMUNetworkLive.stateAtStart(net()), to: net(), canSwapBackend: true).isEmpty)
+        let monitor = RecordingMonitor()
+        let (a, _) = applier(QEMUNetworkLive.stateAtStart(saved), monitor: monitor)
+        let result = await a.apply(saved, policy: SharingPolicy(profile: .default))
+        XCTAssertEqual(monitor.log, ["hmp set_link nic0 off"])
+        XCTAssertTrue(result.isClean)
+        XCTAssertFalse(a.current.cableIsConnected)
+    }
+
+    /// The policy handed in decides, whatever the VM started with: no forward opens and no bridge is
+    /// taken once connections in, or bridging, are no longer allowed.
+    @MainActor
+    func testTheCurrentPolicyDecidesWhatALiveChangeMayOpen() async {
+        let monitor = RecordingMonitor()
+        let (a, factory) = applier(net(), monitor: monitor, bridges: [FakeBridge(path: "/x")])
+        var restricted = SharingProfile.default
+        restricted.network.inbound = false
+        restricted.network.bridged = false
+        let forwards = await a.apply(net(forwards: [(8080, 80)]), policy: SharingPolicy(profile: restricted))
+        XCTAssertTrue(monitor.log.isEmpty, "\(monitor.log)")
+        XCTAssertTrue(forwards.applied.isEmpty)
+        let bridged = await a.apply(net(.bridged, interface: "en0"), policy: SharingPolicy(profile: restricted))
+        XCTAssertTrue(monitor.log.isEmpty, "\(monitor.log)")
+        XCTAssertEqual(factory.opened, 0)
+        XCTAssertTrue(bridged.applied.isEmpty)
+        XCTAssertEqual(a.current.mode, .nat)
+    }
+
+    /// Forwards closed because connections in were revoked are forgotten, so the same forwards open again
+    /// when they are saved after the permission is back.
+    @MainActor
+    func testForwardsClosedByThePolicyOpenAgainOnTheNextSave() async {
+        let monitor = RecordingMonitor()
+        monitor.humanReplies = ["hostfwd_remove": "host forwarding rule for tcp:127.0.0.1:2222 removed\r\n", "hostfwd_add": ""]
+        let (a, _) = applier(net(forwards: [(2222, 22)]), monitor: monitor)
+        let closed = await a.closeInbound(servicePorts: [47010])
+        XCTAssertEqual(closed, 2)
+        XCTAssertEqual(monitor.log, ["hmp hostfwd_remove net0 tcp:127.0.0.1:2222", "hmp hostfwd_remove net0 tcp:127.0.0.1:47010"])
+        XCTAssertTrue(a.current.portForwards.isEmpty)
+        let result = await a.apply(net(forwards: [(2222, 22)]), policy: SharingPolicy(profile: .default))
+        XCTAssertEqual(monitor.log.last, "hmp hostfwd_add net0 tcp:127.0.0.1:2222-:22")
+        XCTAssertEqual(result.applied, ["Port forwards are updated."])
+    }
+
+    /// The backend could not be deleted after it left the hub: it goes back into the hub.
+    @MainActor
+    func testABackendThatCannotBeDeletedGoesBackIntoTheHub() async {
+        let monitor = RecordingMonitor()
+        monitor.failDelete = "net0"
+        let bridge = FakeBridge(path: "/x")
+        let (a, _) = applier(net(), monitor: monitor, bridges: [bridge])
+        var profile = SharingProfile.default
+        profile.network.bridged = true
+        let result = await a.apply(net(.bridged, interface: "en0"), policy: SharingPolicy(profile: profile))
+        XCTAssertEqual(result.failures.count, 1)
+        XCTAssertEqual(monitor.log, ["qmp netdev_del hub0be", "qmp netdev_del net0", "qmp netdev_add hubport hub0be"])
+        XCTAssertTrue(bridge.closed)
+        XCTAssertEqual(a.current.mode, .nat)
+    }
+
+    @MainActor
+    func testASwapWithPublishedServicesSaysTheyNeedARestart() async {
+        let monitor = RecordingMonitor()
+        let (a, _) = applier(net(), monitor: monitor, bridges: [FakeBridge(path: "/x")], serviceBackends: [8080: 47010])
+        var profile = SharingProfile.default
+        profile.network.bridged = true
+        let result = await a.apply(net(.bridged, interface: "en0"), policy: SharingPolicy(profile: profile))
+        XCTAssertTrue(result.isClean, "\(result.failures)")
+        XCTAssertEqual(result.atNextStart, [QEMUNetworkLive.servicesNote])
+    }
+
+    func testAMacPortCanBeForwardedOnlyOnce() {
+        XCTAssertNil(QEMUNetworkLive.forwardProblem([PortForward(hostPort: 2222, guestPort: 22), PortForward(hostPort: 8080, guestPort: 22)]))
+        XCTAssertNil(QEMUNetworkLive.forwardProblem([]))
+        XCTAssertEqual(QEMUNetworkLive.forwardProblem([PortForward(hostPort: 2222, guestPort: 22), PortForward(hostPort: 2222, guestPort: 80)])?.contains("2222"), true)
+        XCTAssertNotNil(QEMUNetworkLive.forwardProblem([PortForward(hostPort: 2222, guestPort: 22), PortForward(hostPort: 2222, guestPort: 22)]))
+        // A forward listed twice is still one step in a plan.
+        let twice = QEMUNetworkLive.plan(from: net(), to: net(forwards: [(2222, 22), (2222, 22)]), canSwapBackend: true)
+        XCTAssertEqual(twice.steps, [.hostForwardAdd("tcp:127.0.0.1:2222-:22")])
+    }
+
     func testTheCommandLineHasTheHubAndTheAdapterOnItsPort() throws {
         let user = QEMUCommandBuilder.userNetdev(network: net(forwards: [(2222, 22)]), policy: SharingPolicy(profile: .default),
                                                  hostServicePort: nil, serviceBackends: [:])
@@ -254,6 +342,8 @@ final class RecordingMonitor: NetworkMonitor, @unchecked Sendable {
     var humanReplies: [String: String] = [:]
     /// A netdev_add of this type is refused.
     var failAdd: String?
+    /// A netdev_del of this id is refused.
+    var failDelete: String?
 
     func humanCommand(_ line: String) async throws -> String {
         log.append("hmp \(line)")
@@ -272,6 +362,7 @@ final class RecordingMonitor: NetworkMonitor, @unchecked Sendable {
             }
         }
         log.append(text)
+        if name == "netdev_del", let failDelete, arguments?["id"] as? String == failDelete { throw VMError("QEMU rejected the command.") }
         if name == "netdev_add", let failAdd, arguments?["type"] as? String == failAdd { throw VMError("QEMU rejected the command.") }
     }
 }

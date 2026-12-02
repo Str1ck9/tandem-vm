@@ -365,7 +365,7 @@ pub fn pid_alive(pid: u32) -> bool { std::path::Path::new(&format!("/proc/{pid}"
 pub fn file_drop_available() -> bool { (unsafe { libc::geteuid() }) == 0 && super::linux_x11::windows_available() }
 pub fn drop_target_folder(x: i32, y: i32) -> Option<std::path::PathBuf> { super::linux_x11::drop_target_folder(x, y) }
 pub fn fallback_drop_folder() -> Option<std::path::PathBuf> { super::linux_x11::fallback_drop_folder() }
-pub fn act_as_session_user() { super::linux_x11::act_as_session_user() }
+pub fn act_as_session_user() -> bool { super::linux_x11::act_as_session_user() }
 pub fn selected_files_at(x: i32, y: i32) -> Result<Vec<String>, String> { super::linux_x11::selected_files_at(x, y) }
 pub fn agent_data_dir() -> std::path::PathBuf { std::path::PathBuf::from("/var/lib/tandem") }
 
@@ -387,36 +387,46 @@ pub fn message_box(title: &str, text: &str) {
 
 /// Adds "Send to Mac (Tandem)" to the file managers of every person's account: a script for the
 /// Nautilus and Caja Scripts menus, an action for Nemo, Thunar and PCManFM.
+///
+/// The files go into folders their owner controls, and the agent is root: a link put there ("Send to
+/// Mac" pointing at /etc/passwd, or `.config/caja` pointing at /etc/cron.d) must not turn this into
+/// root writing wherever the link leads. So each account's files are written by a thread that acts as
+/// that account (the kernel then refuses what the person could not do themselves), every folder on the
+/// way is opened without following links, and the file is made anew beside the old one and renamed
+/// over it. Nothing is chowned by path: what the thread makes is the account's from the start.
 pub fn install_send_to() {
-    use std::os::unix::fs::{chown, PermissionsExt};
+    use super::bounded::{read_under, write_under, USER_FILE_LIMIT};
+    use super::linux_text as text;
     if (unsafe { libc::geteuid() }) != 0 { return; }
     let agent = std::env::current_exe().ok().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| "/usr/local/bin/tandem-agent".into());
-    let accounts = super::linux_text::parse_passwd(&std::fs::read_to_string("/etc/passwd").unwrap_or_default());
-    for account in accounts.iter().filter(|a| super::linux_text::is_person(a, a.home.is_dir())) {
-        let write = |path: std::path::PathBuf, content: &str, executable: bool| {
-            if std::fs::read_to_string(&path).map(|old| old == content).unwrap_or(false) { return; }
-            // Folders made on the way belong to the person too.
-            let mut made = Vec::new();
-            let mut dir = path.parent().map(std::path::Path::to_path_buf);
-            while let Some(d) = dir.filter(|d| !d.exists() && d.starts_with(&account.home)) { made.push(d.clone()); dir = d.parent().map(std::path::Path::to_path_buf); }
-            if std::fs::create_dir_all(path.parent().unwrap_or(&account.home)).is_err() { return; }
-            for d in &made { let _ = chown(d, Some(account.uid), Some(account.gid)); }
-            if std::fs::write(&path, content).is_err() { return; }
-            let _ = chown(&path, Some(account.uid), Some(account.gid));
-            if executable { let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)); }
-        };
-        let name = super::linux_text::SEND_TO_NAME;
-        if have("nautilus") { write(account.home.join(".local/share/nautilus/scripts").join(name), &super::linux_text::send_to_script(&agent), true); }
-        if have("caja") { write(account.home.join(".config/caja/scripts").join(name), &super::linux_text::send_to_script(&agent), true); }
-        if have("nemo") { write(account.home.join(".local/share/nemo/actions/tandem-send-to-mac.nemo_action"), &super::linux_text::nemo_action(&agent), false); }
-        if have("pcmanfm") || have("pcmanfm-qt") {
-            write(account.home.join(".local/share/file-manager/actions/tandem-send-to-mac.desktop"), &super::linux_text::libfm_action(&agent), false);
-        }
-        if have("thunar") {
-            let path = account.home.join(".config/Thunar/uca.xml");
-            let existing = std::fs::read_to_string(&path).ok();
-            if let Some(merged) = super::linux_text::merge_thunar_uca(existing.as_deref(), &agent) { write(path, &merged, false); }
-        }
+    let accounts = text::parse_passwd(&std::fs::read_to_string("/etc/passwd").unwrap_or_default());
+    let managers = (have("nautilus"), have("caja"), have("nemo"), have("pcmanfm") || have("pcmanfm-qt"), have("thunar"));
+    for account in accounts.into_iter().filter(|a| text::is_person(a, a.home.is_dir())) {
+        let agent = agent.clone();
+        // A thread of its own: the identity it takes on stays with it and ends with it.
+        let writer = std::thread::spawn(move || {
+            if !super::linux_desktop::act_as(&account.name, account.uid, account.gid) { return; }
+            let home = &account.home;
+            let write = |relative: &str, content: &str, executable: bool| {
+                if let Err(error) = write_under(home, relative, content.as_bytes(), if executable { 0o755 } else { 0o644 }) {
+                    eprintln!("Send to Mac was not added at {}/{relative}: {error}", home.display());
+                }
+            };
+            let (nautilus, caja, nemo, pcmanfm, thunar) = managers;
+            let name = text::SEND_TO_NAME;
+            if nautilus { write(&format!(".local/share/nautilus/scripts/{name}"), &text::send_to_script(&agent), true); }
+            if caja { write(&format!(".config/caja/scripts/{name}"), &text::send_to_script(&agent), true); }
+            if nemo { write(".local/share/nemo/actions/tandem-send-to-mac.nemo_action", &text::nemo_action(&agent), false); }
+            if pcmanfm { write(".local/share/file-manager/actions/tandem-send-to-mac.desktop", &text::libfm_action(&agent), false); }
+            if thunar {
+                // A file that cannot be read safely is left alone: merging into "nothing" would replace it.
+                if let Ok(existing) = read_under(home, ".config/Thunar/uca.xml", USER_FILE_LIMIT) {
+                    let existing = existing.map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
+                    if let Some(merged) = text::merge_thunar_uca(existing.as_deref(), &agent) { write(".config/Thunar/uca.xml", &merged, false); }
+                }
+            }
+        });
+        let _ = writer.join();
     }
 }
 

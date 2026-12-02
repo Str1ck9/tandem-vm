@@ -82,6 +82,15 @@ public final class ControlSocketServer: @unchecked Sendable {
         }
     }
 
+    /// True when the other end has closed the connection (or its sending side): nothing more will come
+    /// and, for the clients Tandem ships, nobody is waiting for the answer.
+    static func peerHasGone(_ fd: Int32) -> Bool {
+        var byte: UInt8 = 0
+        let n = recv(fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT)
+        if n == 0 { return true }
+        return n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR
+    }
+
     private func serve(_ fd: Int32) {
         var buffer = Data()
         while let line = ControlSocket.readLine(fd, buffer: &buffer, limit: 8 << 20) {
@@ -91,8 +100,13 @@ public final class ControlSocketServer: @unchecked Sendable {
                 let done = DispatchSemaphore(value: 0)
                 let box = ResponseBox()
                 let handle = self.handle
-                Task { box.value = await handle(request); done.signal() }
-                done.wait()
+                let work = Task { box.value = await handle(request); done.signal() }
+                // A client that has gone away is not waited for: its request is cancelled, so a request that
+                // waits (for a VM to start, for guest tools) cannot hold this connection's place for ever.
+                var gone = false
+                while done.wait(timeout: .now() + .milliseconds(500)) == .timedOut {
+                    if !gone, Self.peerHasGone(fd) { gone = true; work.cancel() }
+                }
                 response = box.value ?? .failure(request.id, .failed("No answer."))
             } else {
                 response = .failure(0, ControlError("bad-request", "The request is not valid JSON for control protocol version \(ControlProtocol.version)."))

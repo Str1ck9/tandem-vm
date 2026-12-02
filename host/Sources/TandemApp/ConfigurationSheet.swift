@@ -652,6 +652,10 @@ struct ConfigurationSheet: View {
             }
             parsed.append(PortForward(hostPort: parts[0], guestPort: parts[1]))
         }
+        if let problem = QEMUNetworkLive.forwardProblem(parsed) {
+            fail(problem, tab: .hardware, pane: "network")
+            return nil
+        }
         return parsed
     }
 
@@ -668,6 +672,10 @@ struct ConfigurationSheet: View {
         Task {
             do {
                 let result = try await session.applyNetworkLive(config.network, behavior: config.behaviorOrDefault)
+                if config.behaviorOrDefault.autoStart == .withMac, let problem = LoginItem.sync(with: AppDelegate.shared?.model) {
+                    errorText = "Saved, but Tandem could not be added to the Mac’s login items: \(problem)"
+                    return
+                }
                 if result.isClean && result.atNextStart.isEmpty { dismiss() }
                 // Otherwise the pane stays, with what happened, so that nothing is missed.
             } catch {

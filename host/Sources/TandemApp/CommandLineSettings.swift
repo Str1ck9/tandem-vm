@@ -10,8 +10,9 @@ struct CommandLineSettings: View {
     @State private var activity: [AIActivityEntry] = []
 
     private func activityRow(_ entry: AIActivityEntry) -> some View {
-        let symbol = entry.outcome == "allowed" ? "checkmark.circle" : (entry.outcome == "denied" ? "hand.raised.fill" : "exclamationmark.triangle")
-        let colour: Color = entry.outcome == "allowed" ? .green : (entry.outcome == "denied" ? .orange : .red)
+        let started = entry.outcome == "started"
+        let symbol = started ? "play.circle" : entry.outcome == "allowed" ? "checkmark.circle" : (entry.outcome == "denied" ? "hand.raised.fill" : "exclamationmark.triangle")
+        let colour: Color = started ? .secondary : entry.outcome == "allowed" ? .green : (entry.outcome == "denied" ? .orange : .red)
         return HStack(alignment: .firstTextBaseline, spacing: 6) {
             Image(systemName: symbol).foregroundStyle(colour).frame(width: 16)
             Text(entry.time.formatted(date: .omitted, time: .standard)).monospacedDigit().foregroundStyle(.secondary)

@@ -2,6 +2,7 @@
 //! of windows, the folder under the pointer for a file drop, and the files selected in a file manager.
 //! Speaks the X11 protocol itself (x11rb), as the agent runs as root outside the session and must not
 //! depend on any tool being installed in the guest.
+use super::bounded;
 use super::linux_desktop::{self as desktop, SessionUser};
 use super::linux_text as text;
 use super::{GuestWindow, WindowList};
@@ -34,7 +35,8 @@ fn session_display(user: &SessionUser) -> Option<(String, PathBuf, Vec<u8>, Vec<
     let (number, socket) = text::local_display(display)?;
     let path = user.env_value("XAUTHORITY").map(PathBuf::from).unwrap_or_else(|| user.home.join(".Xauthority"));
     let host = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
-    let bytes = std::fs::read(&path).unwrap_or_default();
+    // The path comes from a user's process: only a regular file of ordinary size is read.
+    let bytes = bounded::read_file(&path, bounded::USER_FILE_LIMIT).unwrap_or_default();
     let (name, data) = text::parse_xauthority(&bytes, &number, host.trim()).unwrap_or_default();
     Some((number, socket, name, data))
 }
@@ -119,9 +121,7 @@ impl Display {
         let states: Vec<String> = state_atoms.iter().map(|a| self.atom_name(*a)).collect();
         let types: Vec<String> = type_atoms.iter().map(|a| self.atom_name(*a)).collect();
         let kind = text::window_kind(&types);
-        let (left, right, top, bottom) = match frame[..] { [l, r, t, b] => (l as i32, r as i32, t as i32, b as i32), _ => (0, 0, 0, 0) };
-        let (x, y) = (origin.dst_x as i32 - left, origin.dst_y as i32 - top);
-        let (width, height) = (size.width as i32 + left + right, size.height as i32 + top + bottom);
+        let (x, y, width, height) = text::framed_geometry(origin.dst_x as i32, origin.dst_y as i32, size.width as i32, size.height as i32, &frame);
         let skip_taskbar = states.iter().any(|s| s == "_NET_WM_STATE_SKIP_TASKBAR");
         if !text::worth_listing(kind, width, height, skip_taskbar) { return None; }
         let app = if pid != 0 { std::fs::read_to_string(format!("/proc/{pid}/comm")).map(|s| s.trim().to_string()).unwrap_or_default() } else { String::new() };
@@ -169,11 +169,11 @@ impl Display {
     fn tap_keys(&self, keysyms: &[u32]) -> Result<(), String> {
         let setup = self.conn.setup();
         let (min, max) = (setup.min_keycode, setup.max_keycode);
-        let map = self.conn.get_keyboard_mapping(min, max - min + 1).map_err(|e| e.to_string())?.reply().map_err(|e| e.to_string())?;
+        // What the server says about its keys is not trusted to add up.
+        let count = max.saturating_sub(min).saturating_add(1);
+        let map = self.conn.get_keyboard_mapping(min, count).map_err(|e| e.to_string())?.reply().map_err(|e| e.to_string())?;
         let per = map.keysyms_per_keycode as usize;
-        let keycode = |sym: u32| -> Option<u8> {
-            (0..(max - min + 1) as usize).find(|i| map.keysyms[i * per..(i + 1) * per].contains(&sym)).map(|i| min + i as u8)
-        };
+        let keycode = |sym: u32| -> Option<u8> { text::keycode_for(&map.keysyms, per, min, sym) };
         let codes: Vec<u8> = keysyms.iter().map(|s| keycode(*s).ok_or(format!("no key for {s:#x}"))).collect::<Result<_, _>>()?;
         let fake = |kind: u8, code: u8| self.conn.xtest_fake_input(kind, code, 0, self.root, 0, 0, 0).map(|_| ()).map_err(|e| e.to_string());
         for code in &codes { fake(2, *code)?; }
@@ -284,7 +284,7 @@ fn window_at(x: i32, y: i32) -> Option<GuestWindow> {
 
 fn user_directories(user: &SessionUser) -> Vec<(String, PathBuf)> {
     let config = user.home.join(".config/user-dirs.dirs");
-    text::parse_user_dirs(&std::fs::read_to_string(config).unwrap_or_default(), &user.home)
+    text::parse_user_dirs(&bounded::read_text(&config, bounded::USER_FILE_LIMIT).unwrap_or_default(), &user.home)
 }
 
 fn special_folder(user: &SessionUser, key: &str, fallback: &str) -> PathBuf {
@@ -316,24 +316,39 @@ pub fn fallback_drop_folder() -> Option<PathBuf> {
 
 /// From now on this thread creates files as the signed-in user: what a drop writes belongs to them, and
 /// only what they may write can be written. Linux keeps the file-system identity per thread, so the
-/// agent's other work stays root's.
-pub fn act_as_session_user() {
+/// agent's other work stays root's. False when there is nobody to act as or the switch did not take:
+/// the caller must then not touch any file, as it would do so as root.
+pub fn act_as_session_user() -> bool {
+    if (unsafe { libc::geteuid() }) != 0 { return true; }
     let Some(user) = desktop::session_user().or_else(|| desktop::primary_account().map(|a| SessionUser {
-        uid: a.uid, gid: a.gid, name: a.name, home: a.home, env: Vec::new() })) else { return };
-    if (unsafe { libc::geteuid() }) != 0 { return; }
-    unsafe {
-        libc::setfsgid(user.gid as _);
-        libc::setfsuid(user.uid as _);
-    }
+        uid: a.uid, gid: a.gid, name: a.name, home: a.home, env: Vec::new() })) else { return false };
+    desktop::act_as(&user.name, user.uid, user.gid)
 }
 
-/// Reads what the clipboard offers for `target` with `xclip`, in the user's session.
+/// The most a clipboard answer may be (a list of selected files), and how long `xclip` may take.
+const CLIPBOARD_ANSWER_LIMIT: usize = 4 * 1024 * 1024;
+const CLIPBOARD_ANSWER_TIME: Duration = Duration::from_secs(1);
+
+/// Reads what the clipboard offers for `target` with `xclip`, run as the user in their session. A
+/// program that owns the clipboard and never answers costs a second, not the thread.
 fn clipboard_target(user: &SessionUser, target: &str) -> Option<String> {
     let mut command = std::process::Command::new("xclip");
     command.args(["-selection", "clipboard", "-t", target, "-o"]).env_clear().envs(user.env.iter().cloned())
-        .stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null());
-    let output = command.output().ok()?;
-    output.status.success().then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+        .env("HOME", &user.home).current_dir("/");
+    desktop::run_as(&mut command, user);
+    let (success, output) = bounded::run_capped(&mut command, CLIPBOARD_ANSWER_TIME, CLIPBOARD_ANSWER_LIMIT)?;
+    success.then(|| String::from_utf8_lossy(&output).into_owned())
+}
+
+/// Holds the clipboard's forwarding to the Mac back while it exists, however the code using it ends.
+struct ClipboardPause;
+
+impl ClipboardPause {
+    fn begin() -> ClipboardPause { super::set_clipboard_paused(true); ClipboardPause }
+}
+
+impl Drop for ClipboardPause {
+    fn drop(&mut self) { super::set_clipboard_paused(false); }
 }
 
 /// The files selected in the file manager window under the guest pixel. A file manager does not say what
@@ -344,11 +359,22 @@ pub fn selected_files_at(x: i32, y: i32) -> Result<Vec<String>, String> {
         .ok_or("Dragging files out works from a file manager window.")?;
     let user = desktop::session_user().ok_or("Nobody is signed in to the desktop.")?;
     let before = super::clipboard_get();
-    super::set_clipboard_paused(true);
+    let pause = ClipboardPause::begin();
     let result = (|| {
         with_display(|d| {
-            let _ = d.act(window.id as Window, link_proto::window_action::ACTIVATE);
-            std::thread::sleep(Duration::from_millis(120));
+            let target = window.id as Window;
+            let _ = d.act(target, link_proto::window_action::ACTIVATE);
+            // The keys go to whichever window has the keyboard. Ctrl+C in any other window is not a
+            // copy (in a terminal it ends the running program), so the window manager must have made
+            // this one active first; it may refuse or take its time.
+            let mut active = false;
+            for _ in 0..10 {
+                std::thread::sleep(Duration::from_millis(40));
+                if d.stacking().1 == Some(target) { active = true; break; }
+            }
+            if !active { return Some(Err("That window could not be brought to the front.".to_string())); }
+            // A moment for the keyboard focus to follow the activation.
+            std::thread::sleep(Duration::from_millis(80));
             Some(d.tap_keys(&[0xffe3, 0x63])) // Control_L, c
         }).ok_or("The desktop is not reachable.".to_string())??;
         for _ in 0..30 {
@@ -363,6 +389,6 @@ pub fn selected_files_at(x: i32, y: i32) -> Result<Vec<String>, String> {
         Err("Nothing is selected in that window.".to_string())
     })();
     if let Some(previous) = before { let _ = super::clipboard_set(&previous); }
-    super::set_clipboard_paused(false);
+    drop(pause);
     result
 }

@@ -13,15 +13,18 @@ extension VMSession {
         guard let qemu = engine as? QEMUEngine, canChangeNetworkLive else {
             throw VMError("The network of “\(config.name)” can be changed while it runs only on the QEMU engine.")
         }
-        // What the user typed is what a later start uses, whatever happens to the running VM.
-        var saved = bundle.config
-        saved.network = requested
-        saved.behavior = behavior == VMBehavior() ? nil : behavior
-        let result = try await qemu.applyNetwork(requested)
-        bundle.config = saved
+        // Checked against the sharing profile as it is now, not as it was when the VM started.
+        let result = try await qemu.applyNetwork(requested, policy: sharingPolicy)
+        // Shown whether or not the save below works: the running VM has already changed.
+        networkApplyResult = result
+        // What the user typed is what a later start uses, whatever happened to the running VM. Only these two
+        // parts are written, on top of the configuration as it is now: other settings may have been saved
+        // while QEMU was being changed (the display size, a sharing profile changed from the command line).
+        bundle.config.network = requested
+        bundle.config.behavior = behavior == VMBehavior() ? nil : behavior
         try bundle.save()
         screen?.inputSettings = GuestInputSettings(behavior)
-        networkApplyResult = result
+        LoginItem.sync(with: AppDelegate.shared?.model)
         return result
     }
 

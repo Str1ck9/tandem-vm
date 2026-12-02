@@ -12,55 +12,88 @@ import VMCore
 final class ControlService {
     private weak var model: AppModel?
     let libraryRoot: URL
+    /// Puts a question to the person at the Mac (`AccessApproval`).
+    private let askApproval: AccessApproval.Ask?
 
-    init(model: AppModel, libraryRoot: URL) {
+    init(model: AppModel, libraryRoot: URL,
+         askApproval: AccessApproval.Ask? = { name, change in await AccessApprovalAlert.ask(vmName: name, change: change) }) {
         self.model = model
         self.libraryRoot = libraryRoot
+        self.askApproval = askApproval
+    }
+
+    /// What is learnt about a request while it is answered, for the activity log.
+    private final class RequestContext {
+        /// The VM the request turned out to mean.
+        var vmName: String?
     }
 
     nonisolated func handle(_ request: ControlRequest) async -> ControlResponse {
-        await MainActor.run { () -> Task<ControlResponse, Never> in
+        let task = await MainActor.run { () -> Task<ControlResponse, Never> in
             Task { @MainActor in
+                let context = RequestContext()
                 let response: ControlResponse
                 do {
                     try ControlGate.check(request, settings: ControlSettings.load(libraryRoot: self.libraryRoot))
-                    response = .success(request.id, try await self.perform(request))
+                    response = .success(request.id, try await self.perform(request, context))
                 } catch let error as ControlError {
                     response = .failure(request.id, error)
                 } catch let error as VMError {
                     response = .failure(request.id, .failed(error.message, detail: error.detail))
+                } catch is CancellationError {
+                    response = .failure(request.id, ControlError("cancelled", "The client went away before “\(request.op)” had finished.",
+                                                                 detail: "What had been started was not undone."))
                 } catch {
                     response = .failure(request.id, .failed(error.localizedDescription))
                 }
-                // Everything an AI tool asks is written down, allowed or not.
-                if request.client == .mcp {
-                    AIActivityLog.append(AIActivityLog.entry(for: request, response: response), libraryRoot: self.libraryRoot)
+                // Everything an AI tool asks is written down, allowed or not; so is every request, from any
+                // client, that can change who may use a VM.
+                if self.isLogged(request) {
+                    AIActivityLog.append(AIActivityLog.entry(for: request, response: response, vmName: context.vmName), libraryRoot: self.libraryRoot)
                 }
                 return response
             }
-        }.value
+        }
+        // When the client goes away the server cancels the request; pass that on, so a wait ends.
+        return await withTaskCancellationHandler { await task.value } onCancel: { task.cancel() }
     }
+
+    private nonisolated func isLogged(_ r: ControlRequest) -> Bool {
+        r.client == .mcp || AccessApproval.concernsAccess(op: r.operation, args: r.args)
+    }
+
+    /// Operations that can take a long time or never finish. An AI tool's request for one is written to the
+    /// log when it is accepted, so the log has it even if no answer ever follows.
+    private static let slowOps: Set<ControlOp> = [.start, .resume, .stop, .suspend, .snapshotTake, .snapshotRevert, .clone, .exec]
 
     // MARK: Dispatch
 
-    private func perform(_ r: ControlRequest) async throws -> JSON {
+    private func perform(_ r: ControlRequest, _ context: RequestContext) async throws -> JSON {
         guard let model else { throw ControlError("unavailable", "Tandem is shutting down.") }
         guard let op = r.operation else { throw ControlError("unknown-op", "Unknown operation “\(r.op)”.") }
+        let fromAI = r.client == .mcp
+        // A VM closed to AI tools (AI level Off) is not shown to them at all.
+        let visible = model.sessions.filter { AIAuthorization.isVisible(to: r.client, tier: decidingPolicy($0).aiTier) }
         switch op {
         case .status:
             let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "development"
             return .object(["app": "Tandem", "version": .string(version), "library": .string(libraryRoot.path),
-                            "vms": JSON(model.sessions.count), "running": JSON(model.runningCount),
+                            "vms": JSON(visible.count), "running": JSON(fromAI ? visible.filter { $0.state.isActive }.count : model.runningCount),
                             "allowAITools": JSON(ControlSettings.load(libraryRoot: libraryRoot).allowAITools)])
         case .list:
-            return .array(model.sessions.map(summary))
+            return .array(visible.map(summary))
         default: break
         }
         let session = try find(r.vm ?? "", in: model)
-        let fromAI = r.client == .mcp
+        context.vmName = session.config.name
         // An AI tool is held to the VM's AI level, read from the bundle's files so that a level the person
         // has just lowered applies at once (the same reason `decidingPolicy` exists).
-        if fromAI { try AIAuthorization.authorize(r, vmName: session.config.name, tier: decidingPolicy(session).aiTier) }
+        let policy = decidingPolicy(session)
+        guard AIAuthorization.isVisible(to: r.client, tier: policy.aiTier) else { throw AIAuthorization.unknownVM(r.vm ?? "") }
+        if fromAI { try AIAuthorization.authorize(r, vmName: session.config.name, tier: policy.aiTier) }
+        if fromAI, Self.slowOps.contains(op) {
+            AIActivityLog.append(AIActivityLog.entry(for: r, response: nil, vmName: session.config.name, outcome: "started"), libraryRoot: libraryRoot)
+        }
         switch op {
         case .info: return info(session)
         case .ip:
@@ -76,7 +109,7 @@ final class ControlService {
         case .suspend:
             guard session.canSuspend else { throw ControlError.failed("“\(session.config.name)” is not running.") }
             session.suspend()
-            try await wait(for: session, timeout: Double(r.int("timeout") ?? 180), what: "suspending") { $0.state == .stopped && $0.isSuspended }
+            try await wait(for: session, timeout: ControlLimits.wait(r.int("timeout"), default: 180), what: "suspending") { $0.state == .stopped && $0.isSuspended }
             return state(session)
         case .pause:
             guard session.can(.pause) else { throw ControlError.failed("“\(session.config.name)” is not running.") }
@@ -120,10 +153,13 @@ final class ControlService {
             return .object(["id": .string(taken.id.uuidString), "name": .string(taken.name)])
         case .snapshotRevert:
             let snapshot = try findSnapshot(r.string("snapshot") ?? "", in: session)
-            // With a baseline snapshot, an AI tool may go back to that one only.
+            // With a baseline snapshot, an AI tool may go back to that one only; with a baseline mark that
+            // cannot be read, to none.
+            let status = SnapshotStore(bundle: session.bundle).baselineStatus()
             let baseline = session.snapshotBaseline
             try AIAuthorization.authorizeRevert(r, vmName: session.config.name, target: snapshot.id, targetName: snapshot.name,
-                                                baseline: baseline, baselineName: session.snapshots.first { $0.id == baseline }?.name)
+                                                baseline: baseline, baselineName: session.snapshots.first { $0.id == baseline }?.name,
+                                                baselineUnreadable: status == .unreadable)
             let wasActive = session.state.isActive
             try await session.goTo(snapshot, savingCurrentAs: nil)
             // A running VM is started again from the snapshot; answer once it runs.
@@ -131,16 +167,21 @@ final class ControlService {
             return .object(["reverted": .string(snapshot.name), "state": .string(session.state.rawValue)])
         case .snapshotDelete:
             let snapshot = try findSnapshot(r.string("snapshot") ?? "", in: session)
+            // Deleting the baseline lifts the limit on what AI tools may go back to: the person says yes first.
+            try await requireApproval(r, session, policy: policy, target: snapshot)
             try await session.deleteSnapshot(snapshot)
             return .object(["deleted": .string(snapshot.name)])
         case .snapshotBaseline:
             // The person's decision (an AI tool is refused above): a snapshot's name or id, or "none".
+            // Taking a baseline away or moving it is approved in the app first.
             let wanted = r.string("snapshot") ?? ""
             if wanted.isEmpty || wanted == "none" {
+                try await requireApproval(r, session, policy: policy, target: nil)
                 try session.setSnapshotBaseline(nil)
                 return .object(["baseline": .null])
             }
             let snapshot = try findSnapshot(wanted, in: session)
+            try await requireApproval(r, session, policy: policy, target: snapshot)
             try session.setSnapshotBaseline(snapshot)
             return .object(["baseline": .string(snapshot.name)])
         case .screenshot:
@@ -155,19 +196,24 @@ final class ControlService {
                 // Who may run commands and what AI tools may do is the user's decision: an AI tool may not widen
                 // its own access (the check above refuses it; this is the same rule where the change is made).
                 if fromAI { throw ControlError.refused("AI tools cannot change who may use a virtual machine.") }
-                var profile = decidingPolicy(session).profile
-                if let wanted = r.string("commands") {
+                let commands = try r.string("commands").map { wanted -> CommandAccess in
                     guard let access = CommandAccess(rawValue: wanted) else {
                         throw ControlError("bad-request", "Commands must be one of: \(CommandAccess.allCases.map(\.rawValue).joined(separator: ", ")).")
                     }
-                    profile.commands = access
+                    return access
                 }
-                if let wanted = r.string("aiTier") {
+                let tier = try r.string("aiTier").map { wanted -> AITier in
                     guard let tier = AITier(rawValue: wanted) else {
                         throw ControlError("bad-request", "The AI level must be one of: \(AITier.allCases.map(\.rawValue).joined(separator: ", ")).")
                     }
-                    profile.aiTier = tier
+                    return tier
                 }
+                // Widening what AI tools may do is approved in the app first; narrowing it is not held up.
+                try await requireApproval(r, session, policy: policy, target: nil)
+                // Read again: the question may have been open for a minute.
+                var profile = decidingPolicy(session).profile
+                if let commands { profile.commands = commands }
+                if let tier { profile.aiTier = tier }
                 try session.setSharing(profile)
                 return await settledSharing(session)
             }
@@ -209,6 +255,22 @@ final class ControlService {
         }
     }
 
+    // MARK: Approval
+
+    /// Asks the person at the Mac before a request that widens what AI tools may do with a VM is carried
+    /// out (`AccessApproval` decides which those are). `target`: the snapshot the request names, if any.
+    private func requireApproval(_ r: ControlRequest, _ session: VMSession, policy: SharingPolicy, target: VMSnapshot?) async throws {
+        guard let op = r.operation else { return }
+        let store = SnapshotStore(bundle: session.bundle)
+        var baseline = store.baseline()
+        // A baseline mark that cannot be read is still a baseline for this purpose: any change to it is asked about.
+        if baseline == nil, store.baselineStatus() == .unreadable { baseline = UUID() }
+        let change = AccessApproval.change(op: op, args: r.args, tier: policy.aiTier, commands: policy.commands,
+                                           baseline: baseline, baselineName: session.snapshots.first { $0.id == baseline }?.name,
+                                           target: target?.id, targetName: target?.name)
+        try await AccessApproval.require(change, vmName: session.config.name, ask: askApproval)
+    }
+
     // MARK: Lookup
 
     private func find(_ key: String, in model: AppModel) throws -> VMSession {
@@ -219,7 +281,7 @@ final class ControlService {
         }
         switch matches.count {
         case 1: return matches[0]
-        case 0: throw ControlError("no-such-vm", "No virtual machine is called “\(key)”.", detail: "`tandem list` shows them.")
+        case 0: throw AIAuthorization.unknownVM(key)
         default: throw ControlError("bad-request", "“\(key)” matches \(matches.count) virtual machines; use the full name or id.")
         }
     }
@@ -290,7 +352,7 @@ final class ControlService {
             guard s.can(.start) else { throw ControlError.failed("“\(s.config.name)” cannot start now: \(s.statusLabel).") }
             s.start()
         }
-        let timeout = Double(r.int("timeout") ?? 300)
+        let timeout = ControlLimits.wait(r.int("timeout"), default: 300)
         if r.bool("wait") ?? true {
             try await wait(for: s, timeout: timeout, what: "starting") { $0.state == .running || $0.state == .error }
             if s.state == .error { throw ControlError.failed("“\(s.config.name)” failed to start.", detail: s.errorMessage) }
@@ -318,7 +380,7 @@ final class ControlService {
             s.stop()
         }
         if r.bool("wait") ?? true {
-            try await wait(for: s, timeout: Double(r.int("timeout") ?? 180), what: "shutting down") { !$0.state.isActive }
+            try await wait(for: s, timeout: ControlLimits.wait(r.int("timeout"), default: 180), what: "shutting down") { !$0.state.isActive }
         }
         return state(s)
     }
@@ -350,14 +412,26 @@ final class ControlService {
         return sharing(s)
     }
 
+    /// Every place that holds virtual machines: the library's folders, VMs registered from elsewhere, and
+    /// (should the registry be out of step) the bundle of every VM the app has open.
+    private var vmLocations: [URL] {
+        let registered = (try? VMLibrary(rootDirectory: libraryRoot))?.protectedLocations ?? []
+        return registered + (model?.sessions.map(\.bundle.url) ?? [])
+    }
+
     private func share(_ s: VMSession, _ r: ControlRequest, fromAI: Bool) throws {
-        guard let path = r.string("path"), !path.isEmpty else { throw ControlError("bad-request", "Give the Mac folder to share.") }
+        guard var path = r.string("path"), !path.isEmpty else { throw ControlError("bad-request", "Give the Mac folder to share.") }
         if fromAI && decidingPolicy(s).profile.preset == .restricted {
             throw ControlError.refused("“\(s.config.name)” is restricted, so AI tools cannot share folders with it.",
                                        detail: "Change its sharing in Configure > Options > Sharing if you want it to have folders.")
         }
-        if fromAI, let refusal = SharingEdit.aiShareRefusal(path: path, home: FileManager.default.homeDirectoryForCurrentUser, libraryRoot: libraryRoot) {
-            throw ControlError.refused(refusal, detail: "You can share it yourself in Configure > Options > Sharing.")
+        if fromAI {
+            // The folder that is checked is the folder that is stored: links are followed once, here.
+            path = SharingEdit.resolvedPath(path)
+            if let refusal = SharingEdit.aiShareRefusal(path: path, home: FileManager.default.homeDirectoryForCurrentUser,
+                                                        libraryRoot: libraryRoot, protected: vmLocations) {
+                throw ControlError.refused(refusal, detail: "You can share it yourself in Configure > Options > Sharing.")
+            }
         }
         // An AI tool's share is read-only unless it asks otherwise (and then needs the Full level).
         let readOnly = r.bool("readOnly") ?? fromAI
@@ -385,7 +459,14 @@ final class ControlService {
         // Just started or resumed: give the guest tools a moment to connect.
         if s.agent == nil {
             do { try await wait(for: s, timeout: 45, what: "waiting for its guest tools") { $0.agent != nil } }
+            catch is CancellationError { throw CancellationError() }
             catch { throw ControlError.failed("“\(s.config.name)”’s guest tools are not connected.", detail: "They connect a few seconds after the guest has started; `tandem start <vm> --wait-tools` waits for them.") }
+            // The wait can be most of a minute: a permission taken away meanwhile is honoured.
+            let now = decidingPolicy(s)
+            if fromAI { try AIAuthorization.authorize(r, vmName: s.config.name, tier: now.aiTier) }
+            do { try now.requireCommands(fromAI: fromAI) }
+            catch let error as VMError { throw ControlError.refused(error.message, detail: error.detail) }
+            guard s.state == .running else { throw ControlError.failed("“\(s.config.name)” is not running.") }
         }
         let request = GuestExecRequest(command: command, user: r.string("user"), elevated: r.bool("elevated") ?? false,
                                        timeoutSeconds: r.int("timeout") ?? GuestExecRequest.defaultTimeout,

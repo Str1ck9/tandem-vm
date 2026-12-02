@@ -210,7 +210,11 @@ pub fn receive(client: &Client, x: i32, y: i32, data: &[u8]) {
         return;
     };
     // Linux: this thread now writes as the person at the desktop (a root agent would own the new files).
-    platform::act_as_session_user();
+    // Without anyone to write as, nothing is written: the copy would be root's, wherever a link leads.
+    if !platform::act_as_session_user() {
+        crate::log_local(&format!("drop {}: refused, there is no user account to copy as", manifest.id));
+        return send_result(client, &manifest.id, "failed", Path::new(""), 0, Some("Nobody is signed in to this guest's desktop to receive the files."));
+    }
     let (folder, fell_back) = match platform::drop_target_folder(x, y) {
         Some(folder) => (folder, false),
         None => match platform::fallback_drop_folder() {
@@ -316,8 +320,9 @@ pub fn drag_out_fetch(text: &str) {
     };
     let paths: Vec<String> = lines.map(str::to_string).filter(|p| !p.is_empty()).collect();
     // Linux: only what the person at the desktop may read is uploaded.
-    platform::act_as_session_user();
-    if let Err(e) = upload_as(&paths, id) {
+    // Without anyone to read as, nothing is read: root may read what the person may not.
+    let result = if platform::act_as_session_user() { upload_as(&paths, id) } else { Err("there is no user account to read the files as".to_string()) };
+    if let Err(e) = result {
         crate::log_local(&format!("drag out {id} failed: {e}"));
         if let Some(port) = remembered_port() {
             let _ = http_send(HOST, port, "PUT", &format!("/{INBOX_SHARE}/{id}.done"), Some(Body::Bytes(Vec::new())));

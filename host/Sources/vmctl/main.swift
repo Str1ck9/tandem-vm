@@ -632,7 +632,11 @@ do {
             let s = pick(); try BundleLease.with(bundle, purpose: "going back to a snapshot") { _ in try store.revertKeepingAccess(to: s.id) }
             print("Went back to \(s.name)")
         case "delete":
-            let s = pick(); try BundleLease.with(bundle, purpose: "deleting a snapshot") { _ in try store.delete(s.id) }
+            let s = pick()
+            // The baseline is what limits AI tools' reverts; deleting it is approved in the app, where the
+            // person at the Mac is asked. vmctl works on the files alone and cannot ask anyone.
+            if let refusal = SnapshotStore.unattendedDeleteRefusal(target: s.id, status: store.baselineStatus()) { fail(refusal) }
+            try BundleLease.with(bundle, purpose: "deleting a snapshot") { _ in try store.delete(s.id) }
             print("Deleted snapshot \(s.name)")
         default: fail("snapshot actions: list, take, revert, delete")
         }

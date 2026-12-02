@@ -240,7 +240,8 @@ baseline <vm> <snapshot>`). An AI tool may then revert only to that snapshot, so
 net. `guest_exec` also needs the VM's own permission, Configure > Options > Sharing > Commands from the Mac ("The
 command-line tool and AI tools"); by default only the command-line tool may run commands, and restricted VMs allow none.
 The app decides all of this on every request, whatever the client claims to be; the `tandem` command is the Mac user's
-own tool and is not limited by the AI level. Every call an AI tool makes, allowed or refused, is listed in Tandem >
+own tool and is not limited by the AI level. Since 0.8.1, giving AI tools more from the `tandem` command (a higher level,
+wider command permission, removing or moving the baseline) asks in the app first, and is refused if nobody answers. Every call an AI tool makes, allowed or refused, is listed in Tandem >
 Settings > Advanced > AI activity (`ai-activity.log` in the library folder). Both clients talk to the app over
 `control.sock` in the library folder (owner-only).
 

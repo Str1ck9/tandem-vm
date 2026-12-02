@@ -88,7 +88,11 @@ public final class VZEngine: NSObject, VMEngine, VZVirtualMachineDelegate, VZVir
     private func startAfterAuxiliaryStorageIsFree() async throws {
         var lastError: Error?
         for _ in 0..<10 {
+            // The bridge of the attempt that failed is given back before another is opened for the same socket.
+            closeBridge()
             try await Task.sleep(nanoseconds: 2_000_000_000)
+            // Stopped while waiting: the lease is gone, so nothing may start.
+            guard lifecycle.state == .starting else { throw VMError("“\(bundle.config.name)” was stopped while it was starting.") }
             do {
                 let configuration = try VZConfigurationBuilder.build(for: bundle, bridgeSocket: try openBridge())
                 self.configuration = configuration

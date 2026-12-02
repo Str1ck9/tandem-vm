@@ -159,7 +159,8 @@ public final class QEMUEngine: VMEngine {
             qmp.onEvent = { [weak self] name, data in Task { @MainActor in self?.handle(event: name, data: data) } }
             self.qmp = qmp
             let bridgePeer = paths.network
-            let live = NetworkLiveApplier(monitor: qmp, current: network, bridge: bridge, localSocket: bridgePeer,
+            // QEMU starts with the cable plugged in; a cable saved unplugged is unplugged just below.
+            let live = NetworkLiveApplier(monitor: qmp, current: QEMUNetworkLive.stateAtStart(network), bridge: bridge, localSocket: bridgePeer,
                                           hostServicePort: { [weak self] in self?.hostServicePort },
                                           serviceBackends: { [weak self] in self?.serviceBackends ?? [:] },
                                           openBridge: { try Self.openBridge($0, peerPath: bridgePeer) })

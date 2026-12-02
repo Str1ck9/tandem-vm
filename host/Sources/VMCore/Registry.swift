@@ -29,15 +29,49 @@ public final class VMLibrary: @unchecked Sendable {
         try fm.createDirectory(at: rootDirectory.appendingPathComponent("VMs"), withIntermediateDirectories: true)
     }
 
+    /// For reading: a registry that is missing or damaged lists nothing extra.
     private func readRegistry() -> RegistryFile {
         guard let data = try? Data(contentsOf: registryURL),
               let file = try? JSONDecoder().decode(RegistryFile.self, from: data) else { return RegistryFile() }
         return file
     }
 
+    /// Where a registry that cannot be read is copied before anything else happens to it.
+    var corruptRegistryURL: URL { rootDirectory.appendingPathComponent("registry.json.corrupt") }
+
+    /// For changing: a registry that exists but cannot be read is never taken for an empty one, because
+    /// writing that back would forget the chosen folder and every VM kept elsewhere. It is copied aside
+    /// (once) and the change is refused.
+    private func registryForWriting() throws -> RegistryFile {
+        guard fm.fileExists(atPath: registryURL.path) else { return RegistryFile() }
+        if let data = try? Data(contentsOf: registryURL), let file = try? JSONDecoder().decode(RegistryFile.self, from: data) { return file }
+        if !fm.fileExists(atPath: corruptRegistryURL.path) { try? fm.copyItem(at: registryURL, to: corruptRegistryURL) }
+        throw VMError("Tandem’s list of virtual machine locations is damaged, so it was not changed.",
+                      detail: "\(registryURL.path) cannot be read. A copy is at \(corruptRegistryURL.path). Repair the file, or delete it to start a new list (virtual machines kept outside the library folder must then be added again).")
+    }
+
     private func writeRegistry(_ file: RegistryFile) throws {
         let e = JSONEncoder(); e.outputFormatting = [.prettyPrinted, .sortedKeys]
         try e.encode(file).write(to: registryURL, options: .atomic)
+    }
+
+    /// Reads, changes and writes the registry as one step, also against another process (the app and
+    /// `vmctl` both change it): a lock file is held for the duration.
+    private func updateRegistry(_ change: (inout RegistryFile) throws -> Void) throws {
+        let lock = open(rootDirectory.appendingPathComponent(".registry.lock").path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+        if lock >= 0 { flock(lock, LOCK_EX) }
+        defer { if lock >= 0 { flock(lock, LOCK_UN); close(lock) } }
+        var file = try registryForWriting()
+        let before = file
+        try change(&file)
+        if file.externalBundles != before.externalBundles || file.vmsDirectory != before.vmsDirectory { try writeRegistry(file) }
+    }
+
+    /// Every place that holds virtual machines or their settings: the library folder, the folder chosen for
+    /// new VMs and each VM registered from elsewhere. An AI tool may not share any of them with a guest.
+    public var protectedLocations: [URL] {
+        let file = readRegistry()
+        return [rootDirectory, vmsDirectory] + file.externalBundles.map { URL(fileURLWithPath: $0, isDirectory: true) }
     }
 
     public struct Listing: Sendable {
@@ -71,17 +105,15 @@ public final class VMLibrary: @unchecked Sendable {
 
     /// Chooses the folder for new and imported VMs; nil goes back to the default. Existing VMs do not move.
     public func setVMsDirectory(_ url: URL?) throws {
-        var file = readRegistry()
+        var chosen: String?
         if let url, url.standardizedFileURL != defaultVMsDirectory.standardizedFileURL {
             try fm.createDirectory(at: url, withIntermediateDirectories: true)
             guard fm.isWritableFile(atPath: url.path) else {
                 throw VMError("Tandem cannot write to “\(url.lastPathComponent)”.", detail: url.path)
             }
-            file.vmsDirectory = url.standardizedFileURL.path
-        } else {
-            file.vmsDirectory = nil
+            chosen = url.standardizedFileURL.path
         }
-        try writeRegistry(file)
+        try updateRegistry { $0.vmsDirectory = chosen }
     }
 
     public func create(_ config: VMConfig, createDisks: Bool = true) throws -> VMBundle {
@@ -127,9 +159,9 @@ public final class VMLibrary: @unchecked Sendable {
     public func register(externalBundleAt url: URL) throws -> VMBundle {
         let bundle = try VMBundle.load(from: url)
         guard !isInLibraryFolder(url) else { return bundle }
-        var file = readRegistry()
-        if !file.externalBundles.contains(url.path) { file.externalBundles.append(url.path) }
-        try writeRegistry(file)
+        try updateRegistry { file in
+            if !file.externalBundles.contains(url.path) { file.externalBundles.append(url.path) }
+        }
         return bundle
     }
 
@@ -138,17 +170,19 @@ public final class VMLibrary: @unchecked Sendable {
     /// disk does. Returns the paths dropped.
     @discardableResult
     public func pruneRegistry() -> [String] {
-        var file = readRegistry()
-        let before = file.externalBundles
-        file.externalBundles = before.filter { path in
-            let url = URL(fileURLWithPath: path)
-            if isInLibraryFolder(url) { return false }
-            if fm.fileExists(atPath: path) { return true }
-            return !Self.volumeIsMounted(for: url)
+        var dropped: [String] = []
+        // A registry that cannot be read is left alone (see `registryForWriting`).
+        try? updateRegistry { file in
+            let before = file.externalBundles
+            file.externalBundles = before.filter { path in
+                let url = URL(fileURLWithPath: path)
+                if isInLibraryFolder(url) { return false }
+                if fm.fileExists(atPath: path) { return true }
+                return !Self.volumeIsMounted(for: url)
+            }
+            dropped = before.filter { !file.externalBundles.contains($0) }
         }
-        guard file.externalBundles != before else { return [] }
-        try? writeRegistry(file)
-        return before.filter { !file.externalBundles.contains($0) }
+        return dropped
     }
 
     /// False for a path on an external volume (/Volumes/<name>/…) whose volume is not mounted.
@@ -161,8 +195,7 @@ public final class VMLibrary: @unchecked Sendable {
     /// Deletes the bundle from disk and forgets it.
     public func delete(_ bundle: VMBundle, toTrash: Bool = false) throws {
         try bundle.delete(toTrash: toTrash)
-        var file = readRegistry()
-        file.externalBundles.removeAll { $0 == bundle.url.path }
-        try writeRegistry(file)
+        // The bundle is gone already; a registry that cannot be changed must not turn that into an error.
+        try? updateRegistry { $0.externalBundles.removeAll { $0 == bundle.url.path } }
     }
 }

@@ -77,12 +77,30 @@ public enum AIAuthorization {
 
     /// A revert by an AI tool. When the VM has a baseline snapshot, that is the only state AI tools may go back
     /// to: a bad run cannot roll back past the safety net it was given. Without a baseline, any snapshot will do.
+    /// A baseline mark that cannot be read (`baselineUnreadable`) refuses every revert by an AI tool: a
+    /// damaged mark must not lift the limit.
     public static func authorizeRevert(_ request: ControlRequest, vmName: String, target: UUID, targetName: String,
-                                       baseline: UUID?, baselineName: String?) throws {
-        guard request.client == .mcp, let baseline, baseline != target else { return }
+                                       baseline: UUID?, baselineName: String?, baselineUnreadable: Bool = false) throws {
+        guard request.client == .mcp else { return }
+        if baselineUnreadable {
+            throw ControlError.refused("“\(vmName)”’s baseline snapshot cannot be read, so AI tools may not go back to any snapshot.",
+                                       detail: "The person at the Mac can mark the baseline again in Snapshot Manager, or with `tandem snapshot baseline`.")
+        }
+        guard let baseline, baseline != target else { return }
         throw ControlError.refused("“\(vmName)” has a baseline snapshot, and AI tools may only go back to that one.",
                                    detail: "“\(targetName)” is not the baseline" + (baselineName.map { " (“\($0)”)." } ?? ".")
                                    + " The person at the Mac can revert to other snapshots in Snapshot Manager.")
+    }
+
+    /// Whether an AI tool is told the VM exists at all. At the Off level it is not: the VM is left out of
+    /// `list`, and a request that names it gets the answer an unknown name gets (`unknownVM`).
+    public static func isVisible(to client: ControlClient, tier: AITier) -> Bool {
+        client != .mcp || tier > .off
+    }
+
+    /// The answer for a name that matches no VM, and for one that is closed to AI tools.
+    public static func unknownVM(_ key: String) -> ControlError {
+        ControlError("no-such-vm", "No virtual machine is called “\(key)”.", detail: "`tandem list` shows them.")
     }
 
     /// A sentence on the level an operation needs, for tool descriptions. Empty for operations that need none.

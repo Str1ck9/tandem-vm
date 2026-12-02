@@ -49,8 +49,14 @@ public enum QEMUNetworkLive {
         } else if new.mode == .nat {
             let oldKeys = Set(old.portForwards.map(key))
             let newKeys = Set(new.portForwards.map(key))
-            for f in old.portForwards where !newKeys.contains(key(f)) { plan.steps.append(.hostForwardRemove("tcp:127.0.0.1:\(f.hostPort)")) }
-            for f in new.portForwards where !oldKeys.contains(key(f)) { plan.steps.append(.hostForwardAdd("tcp:127.0.0.1:\(f.hostPort)-:\(f.guestPort)")) }
+            // Each forward once, however often it is listed.
+            var removed = Set<String>(), added = Set<String>()
+            for f in old.portForwards where !newKeys.contains(key(f)) && removed.insert(key(f)).inserted {
+                plan.steps.append(.hostForwardRemove("tcp:127.0.0.1:\(f.hostPort)"))
+            }
+            for f in new.portForwards where !oldKeys.contains(key(f)) && added.insert(key(f)).inserted {
+                plan.steps.append(.hostForwardAdd("tcp:127.0.0.1:\(f.hostPort)-:\(f.guestPort)"))
+            }
             if oldKeys != newKeys { plan.applied.append("Port forwards are updated.") }
         }
 
@@ -62,6 +68,27 @@ public enum QEMUNetworkLive {
     }
 
     private static func key(_ f: PortForward) -> String { "\(f.hostPort):\(f.guestPort)" }
+
+    /// What QEMU has when it has just started with `network`: everything on its command line, and the cable
+    /// plugged in, because the command line cannot unplug it. Applying `network` on top of this unplugs a
+    /// cable that was saved unplugged.
+    public static func stateAtStart(_ network: NetworkConfig) -> NetworkConfig {
+        var state = network
+        state.cableConnected = nil
+        return state
+    }
+
+    /// Why these port forwards cannot be saved, or nil. A Mac port can be forwarded only once.
+    public static func forwardProblem(_ forwards: [PortForward]) -> String? {
+        var seen = Set<Int>()
+        for f in forwards where !seen.insert(f.hostPort).inserted {
+            return "The Mac port \(f.hostPort) is forwarded more than once. Each Mac port can go to one guest port only."
+        }
+        return nil
+    }
+
+    /// Said after a live move between the shared and the bridged network while services are published.
+    static let servicesNote = "Published services may not reach the virtual machine until it starts again."
 }
 
 public struct NetworkApplyResult: Equatable, Sendable {
@@ -156,6 +183,8 @@ final class NetworkLiveApplier {
                     current.mode = new.mode
                     current.bridgedInterface = new.bridgedInterface
                     current.portForwards = new.mode == .nat ? new.portForwards : current.portForwards
+                    // The relays of published services were set up for the backend the VM started with.
+                    if !serviceBackends().isEmpty { result.atNextStart.append(QEMUNetworkLive.servicesNote) }
                     appliedNotes.insert(new.mode == .bridged ? "The virtual machine moved to the bridged network." : "The virtual machine moved to the shared network.")
                 }
             } catch {
@@ -166,6 +195,19 @@ final class NetworkLiveApplier {
         // In the order the plan gave them.
         result.applied = plan.applied.filter { appliedNotes.contains($0) }
         return result
+    }
+
+    /// Closes the shared network's port forwards and the given private ports (those behind published
+    /// services), and forgets the forwards, so that saving them again later opens them again.
+    /// Returns how many were closed.
+    func closeInbound(servicePorts: [Int]) async -> Int {
+        var closed = 0
+        for port in current.portForwards.map(\.hostPort) + servicePorts {
+            let text = (try? await monitor.humanCommand("hostfwd_remove net0 tcp:127.0.0.1:\(port)")) ?? ""
+            if text.contains("removed") { closed += 1 }
+        }
+        current.portForwards = []
+        return closed
     }
 
     /// "tcp:127.0.0.1:2222-:22" → host 2222, guest 22.
@@ -185,9 +227,17 @@ final class NetworkLiveApplier {
 
         do {
             try await monitor.command("netdev_del", ["id": QEMUCommandBuilder.hubBackendPort])
+        } catch {
+            // Nothing was taken out.
+            newBridge?.close()
+            throw error
+        }
+        do {
             try await monitor.command("netdev_del", ["id": "net0"])
         } catch {
+            // The old backend is still there but no longer in the hub: put it back, so the VM keeps its network.
             newBridge?.close()
+            _ = try? await monitor.command("netdev_add", ["type": "hubport", "id": QEMUCommandBuilder.hubBackendPort, "hubid": 0, "netdev": "net0"])
             throw error
         }
         if old.mode == .bridged { bridge?.close(); bridge = nil }
@@ -231,11 +281,13 @@ final class NetworkLiveApplier {
 extension QEMUEngine {
     /// Applies new network settings to the running VM as far as QEMU allows, and says what has to wait.
     /// The settings are not saved here; the caller saves them (the bundle on disk is what a later start uses).
-    public func applyNetwork(_ requested: NetworkConfig) async throws -> NetworkApplyResult {
+    /// `policy` is the sharing policy as it is now. The engine's own copy of the configuration is from the
+    /// moment the VM started, and the profile may have been tightened since.
+    public func applyNetwork(_ requested: NetworkConfig, policy: SharingPolicy) async throws -> NetworkApplyResult {
         guard let applier = networkLive, lifecycle.state == .running || lifecycle.state == .paused else {
             throw VMError("The virtual machine is not running.")
         }
-        return await applier.apply(requested, policy: SharingPolicy(bundle.config))
+        return await applier.apply(requested, policy: policy)
     }
 
     /// What the running VM has now, if it runs.

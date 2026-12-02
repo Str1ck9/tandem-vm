@@ -42,6 +42,7 @@ struct VMDisplayWindow: View {
             } else if let screen = session.screen {
                 GeometryReader { geometry in
                     GuestScreenView(client: screen).id(ObjectIdentifier(screen))
+                        .background(DisplayWindowReader(session: session))
                         .onChange(of: geometry.size) { _, size in session.windowResized(to: size) }
                         .onChange(of: session.agent != nil) { _, connected in if connected { session.windowResized(to: geometry.size) } }
                 }

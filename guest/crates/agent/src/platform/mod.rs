@@ -20,6 +20,12 @@ mod macos;
 #[cfg(all(target_os = "macos", feature = "macos-guest"))]
 pub use macos::*;
 
+// Reading, writing and running things for a guest's users without trusting their files; built on every
+// Unix so the host's `cargo test` checks it.
+#[cfg(unix)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub mod bounded;
+
 // What the Linux agent reads from a desktop session (desktop files, icons, X11 values); always built, so the host's `cargo test` checks it.
 pub mod linux_text;
 

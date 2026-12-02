@@ -40,6 +40,23 @@ final class GuestDisplayScaleTests: XCTestCase {
         XCTAssertEqual(GuestDisplayScale.recommendedPercent(guestWidth: 1000, viewWidthPoints: -5), 100)
     }
 
+    /// A small screen in a smaller window is not a Retina-sized screen: the scale never leaves Windows a
+    /// desktop narrower than 1024.
+    func testASmallScreenInASmallerWindowIsNotScaledUp() {
+        XCTAssertEqual(GuestDisplayScale.recommendedPercent(guestWidth: 800, viewWidthPoints: 600), 100)
+        XCTAssertEqual(GuestDisplayScale.recommendedPercent(guestWidth: 1280, viewWidthPoints: 640), 125, "1280 / 1.25 = 1024")
+        // A fixed 1920 screen in a 1280-point window may go to 150%: that still leaves 1280.
+        XCTAssertEqual(GuestDisplayScale.recommendedPercent(guestWidth: 1920, viewWidthPoints: 1280), 150)
+        // And in a very small window it stops at the largest step that keeps 1024.
+        XCTAssertEqual(GuestDisplayScale.recommendedPercent(guestWidth: 1920, viewWidthPoints: 640), 175)
+        for guest in stride(from: 800, through: 5120, by: 61) {
+            for view in stride(from: 300, through: 3000, by: 97) {
+                let percent = GuestDisplayScale.recommendedPercent(guestWidth: guest, viewWidthPoints: Double(view))
+                XCTAssertTrue(percent == 100 || Double(guest) * 100 / Double(percent) >= GuestDisplayScale.minimumEffectiveWidth, "\(guest) in \(view): \(percent)")
+            }
+        }
+    }
+
     func testTheSettingsDefaultAndSurviveACodableRoundTrip() throws {
         var display = DisplayConfig()
         XCTAssertTrue(display.matchWindowsScale, "matching the scale is on unless switched off")

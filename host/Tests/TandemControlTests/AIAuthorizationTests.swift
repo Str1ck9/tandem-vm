@@ -213,7 +213,9 @@ final class AIAuthorizationTests: XCTestCase {
         XCTAssertLessThanOrEqual(try FileManager.default.attributesOfItem(atPath: file.path)[.size] as? Int ?? 0, 2_000)
         try Data("not json\n".utf8).write(to: file, options: .atomic)
         AIActivityLog.append(AIActivityEntry(time: Date(), tool: "list", vm: nil, outcome: "allowed"), libraryRoot: root)
-        XCTAssertEqual(AIActivityLog.recent(libraryRoot: root).map(\.tool), ["list"], "the damaged line is skipped")
+        // The damaged line is skipped; what follows the new entry comes from the older files.
+        XCTAssertEqual(AIActivityLog.recent(libraryRoot: root, limit: 1).map(\.tool), ["list"])
+        XCTAssertEqual(Set(AIActivityLog.recent(libraryRoot: root).dropFirst().map(\.tool)), ["start"])
         XCTAssertEqual(AIActivityLog.recent(libraryRoot: root, limit: 0).count, 0)
     }
 

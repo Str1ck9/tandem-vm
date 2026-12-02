@@ -89,9 +89,36 @@ public struct SnapshotStore: Sendable {
     /// one (see `AITier`). Nil when none is marked or the marked one is gone. Kept beside the snapshots, so
     /// it is neither part of a snapshot nor changed by going back to one.
     public func baseline(fileManager fm: FileManager = .default) -> UUID? {
-        guard let data = try? Data(contentsOf: baselineURL), let marked = try? JSONDecoder().decode(Baseline.self, from: data),
-              let id = marked.id else { return nil }
-        return list(fileManager: fm).contains { $0.id == id } ? id : nil
+        if case .marked(let id) = baselineStatus(fileManager: fm) { return id }
+        return nil
+    }
+
+    /// What is known about the baseline, for the rule that decides what an AI tool may go back to.
+    public enum BaselineStatus: Equatable, Sendable {
+        /// No baseline was marked.
+        case none
+        case marked(UUID)
+        /// A baseline was marked, but the mark cannot be read or its snapshot cannot be found. The rule
+        /// must not take this for "no baseline": that would lift the limit exactly when something is wrong.
+        case unreadable
+    }
+
+    public func baselineStatus(fileManager fm: FileManager = .default) -> BaselineStatus {
+        guard fm.fileExists(atPath: baselineURL.path) else { return .none }
+        guard let data = try? Data(contentsOf: baselineURL), let marked = try? JSONDecoder().decode(Baseline.self, from: data) else { return .unreadable }
+        guard let id = marked.id else { return .none }
+        return list(fileManager: fm).contains { $0.id == id } ? .marked(id) : .unreadable
+    }
+
+    /// Why a tool that cannot ask the person at the Mac (`vmctl`) may not delete snapshot `target`, or nil
+    /// when it may: the baseline, and anything while the baseline mark cannot be read, is deleted in Tandem.
+    public static func unattendedDeleteRefusal(target: UUID, status: BaselineStatus) -> String? {
+        let how = "Delete it in Tandem’s Snapshot Manager, or with `tandem snapshot delete`, which asks for approval in Tandem."
+        switch status {
+        case .none: return nil
+        case .marked(let id): return id == target ? "That snapshot is the baseline, the one AI tools may go back to. \(how)" : nil
+        case .unreadable: return "The baseline snapshot mark of this VM cannot be read, so snapshots are not deleted from here. \(how)"
+        }
     }
 
     /// Marks a snapshot as the baseline, or with nil takes the mark away.
@@ -194,7 +221,12 @@ public struct SnapshotStore: Sendable {
     /// then are the VM's files moved aside and the copies moved in, which on one volume are renames. If
     /// anything fails the VM's own files are put back. They are deleted only once the snapshot's files
     /// are all in place, and kept (with the error saying where) whenever putting them back failed.
-    public func revert(to id: UUID, fileManager fm: FileManager = .default, copy: Copier = SnapshotStore.cloneItem) throws {
+    ///
+    /// `adjustingConfig` changes the snapshot's configuration before it is moved in: the copy beside the VM
+    /// is rewritten, so the VM never has the snapshot's unadjusted settings on disk, not even for a moment
+    /// or after a crash. If the copy cannot be read or rewritten, nothing is changed and the revert fails.
+    public func revert(to id: UUID, fileManager fm: FileManager = .default, copy: Copier = SnapshotStore.cloneItem,
+                       adjustingConfig: ((inout VMConfig) -> Void)? = nil) throws {
         let source = folder(id)
         guard fm.fileExists(atPath: source.appendingPathComponent(VMBundle.configFileName).path) else {
             throw VMError("That snapshot is missing or incomplete.")
@@ -216,6 +248,14 @@ public struct SnapshotStore: Sendable {
             try fm.createDirectory(at: staging, withIntermediateDirectories: true)
             incoming = try stateItems(in: source, fileManager: fm)
             for item in incoming { try copy(source.appendingPathComponent(item), staging.appendingPathComponent(item)) }
+            if let adjustingConfig {
+                let staged = staging.appendingPathComponent(VMBundle.configFileName)
+                var config: VMConfig
+                do { config = try ConfigCoding.decoder().decode(VMConfig.self, from: Data(contentsOf: staged)) }
+                catch { throw VMError("The snapshot’s settings cannot be read, so the VM was not changed.", detail: "\(error)") }
+                adjustingConfig(&config)
+                try ConfigCoding.encoder().encode(config).write(to: staged, options: .atomic)
+            }
         } catch {
             try? fm.removeItem(at: staging) // only copies of the snapshot, partial ones included
             try? fm.removeItem(at: journalURL)
@@ -322,20 +362,32 @@ public struct SnapshotStore: Sendable {
         try write(snapshot)
     }
 
-    /// Goes back to a snapshot but keeps who may use the VM as it is now: the AI level and who may run
-    /// commands belong to the VM, not to one of its states. Without this, going back to a snapshot taken at a
-    /// higher level would quietly raise what AI tools may do, and going back to a lower one would quietly
-    /// take it away.
-    public func revertKeepingAccess(to id: UUID) throws {
+    /// Goes back to a snapshot but keeps what the VM shares with the Mac as it is now: the AI level, who may
+    /// run commands, the shared folders, the clipboard, USB and the network rules belong to the VM, not to
+    /// one of its states. Without this, going back to a snapshot would quietly bring back a folder the
+    /// person has since stopped sharing, reopen a network they closed, or raise what AI tools may do.
+    ///
+    /// The settings are put into the snapshot's copy before it is moved in (see `revert`), so there is no
+    /// moment, and no crash, after which the VM holds the snapshot's old access. When the VM's present
+    /// settings cannot be read, the snapshot's are narrowed instead: nothing shared, and no AI tools.
+    public func revertKeepingAccess(to id: UUID, fileManager fm: FileManager = .default, copy: Copier = SnapshotStore.cloneItem) throws {
         let kept = (try? VMBundle.load(from: bundleURL))?.config.sharing
-        try revert(to: id)
-        guard let kept, var restored = try? VMBundle.load(from: bundleURL) else { return }
-        var profile = restored.config.sharing
-        guard profile.aiTier != kept.aiTier || profile.commands != kept.commands else { return }
-        profile.aiTier = kept.aiTier
-        profile.commands = kept.commands
-        restored.config.sharing = profile
-        try restored.save()
+        try revert(to: id, fileManager: fm, copy: copy) { config in
+            config.sharing = Self.accessAfterRevert(current: kept, snapshot: config.sharing)
+        }
+    }
+
+    /// The sharing profile a VM has after going back to a snapshot: the present one, or, when that is
+    /// unknown, the snapshot's with everything an AI tool or the guest could gain taken away.
+    static func accessAfterRevert(current: SharingProfile?, snapshot: SharingProfile) -> SharingProfile {
+        if let current { return current }
+        var narrowed = snapshot
+        narrowed.folders = []
+        narrowed.aiTier = .off
+        if narrowed.commands == .macUserAndAI { narrowed.commands = .macUser }
+        narrowed.network.inbound = false
+        narrowed.network.bridged = false
+        return narrowed
     }
 
     /// Deletes a snapshot. What followed it now follows what it followed.

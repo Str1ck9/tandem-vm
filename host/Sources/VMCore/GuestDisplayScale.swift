@@ -18,9 +18,15 @@ public enum GuestDisplayScale {
         let ratio = Double(guestWidth) / viewWidthPoints
         guard ratio >= threshold else { return 100 }
         let wanted = ratio * 100
-        // The nearest step Windows offers.
-        return steps.min { abs(Double($0) - wanted) < abs(Double($1) - wanted) } ?? 100
+        // The nearest step Windows offers,
+        let nearest = steps.min { abs(Double($0) - wanted) < abs(Double($1) - wanted) } ?? 100
+        // but never one that leaves Windows a desktop narrower than `minimumEffectiveWidth`: a small screen
+        // shown in a smaller window (800 pixels in 600 points) is not a Retina-sized screen.
+        return steps.last { $0 <= nearest && Double(guestWidth) * 100 / Double($0) >= minimumEffectiveWidth } ?? 100
     }
+
+    /// The narrowest desktop, in Windows' own scaled units, that a raised scale may leave.
+    public static let minimumEffectiveWidth = 1024.0
 
     /// The scale to ask Windows for now, or nil when nothing should change: the setting is off, or the
     /// window's size is not known yet.

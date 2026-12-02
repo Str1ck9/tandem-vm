@@ -568,6 +568,111 @@ pub fn merge_thunar_uca(existing: Option<&str>, agent: &str) -> Option<String> {
     }
 }
 
+// MARK: Whose desktop it is, and values the X server hands over
+
+/// The user of a logind session file (`/run/systemd/sessions/<id>`) when that session is the one a person
+/// is sitting at: active, on this machine (not over the network), and a user's own (not the login
+/// screen's). None for any other session.
+pub fn logind_session_user(content: &str) -> Option<u32> {
+    let value = |key: &str| content.lines().find_map(|line| line.strip_prefix(key).and_then(|rest| rest.strip_prefix('=')).map(str::trim));
+    let active = value("ACTIVE").map(|v| v == "1").or_else(|| value("STATE").map(|v| v == "active")).unwrap_or(false);
+    let local = value("REMOTE").map(|v| v == "0").unwrap_or(true);
+    if !active || !local || value("CLASS") != Some("user") { return None; }
+    value("UID")?.parse::<u32>().ok().filter(|uid| (1000..60000).contains(uid))
+}
+
+/// Whether a process environment belongs to a desktop session on this machine's own screen: a Wayland
+/// display, or an X display that is local (`:0`), not one forwarded from elsewhere (`localhost:10.0`).
+pub fn has_local_display(env: &[(String, String)]) -> bool {
+    env.iter().any(|(key, value)| match key.as_str() {
+        "WAYLAND_DISPLAY" => !value.is_empty(),
+        "DISPLAY" => local_display(value).is_some(),
+        _ => false,
+    })
+}
+
+/// The largest picture side the agent decodes; a file claiming more is not read.
+pub const MAX_ICON_SIDE: u32 = 4096;
+
+pub fn icon_size_acceptable(width: u32, height: u32) -> bool {
+    width > 0 && height > 0 && width <= MAX_ICON_SIDE && height <= MAX_ICON_SIDE
+}
+
+/// A window's outer rectangle from its client area's place and size and its `_NET_FRAME_EXTENTS`
+/// (left, right, top, bottom). The extents are a program's to set: each is held to 0..=4096 and the
+/// sums cannot overflow.
+pub fn framed_geometry(x: i32, y: i32, width: i32, height: i32, extents: &[u32]) -> (i32, i32, i32, i32) {
+    let side = |i: usize| extents.get(i).copied().unwrap_or(0).min(4096) as i32;
+    let (left, right, top, bottom) = if extents.len() == 4 { (side(0), side(1), side(2), side(3)) } else { (0, 0, 0, 0) };
+    (x.saturating_sub(left), y.saturating_sub(top), width.saturating_add(left).saturating_add(right), height.saturating_add(top).saturating_add(bottom))
+}
+
+/// The key code that produces `sym`, from a keyboard mapping reply: `per` key symbols for each key code,
+/// the first key code being `min`. A reply shorter than announced is read as far as it goes.
+pub fn keycode_for(keysyms: &[u32], per: usize, min: u8, sym: u32) -> Option<u8> {
+    if per == 0 { return None; }
+    let index = keysyms.chunks(per).position(|symbols| symbols.contains(&sym))?;
+    u8::try_from(index).ok().and_then(|i| min.checked_add(i))
+}
+
+#[cfg(test)]
+mod session_tests {
+    use super::*;
+
+    #[test]
+    fn logind_sessions() {
+        let desk = "# This is private data. Do not parse.\nUID=1000\nUSER=kim\nACTIVE=1\nIS_DISPLAY=1\nSTATE=active\nREMOTE=0\nTYPE=x11\nCLASS=user\nSEAT=seat0\nDISPLAY=:0\n";
+        assert_eq!(logind_session_user(desk), Some(1000));
+        assert_eq!(logind_session_user(&desk.replace("ACTIVE=1", "ACTIVE=0").replace("STATE=active", "STATE=online")), None);
+        assert_eq!(logind_session_user(&desk.replace("REMOTE=0", "REMOTE=1")), None, "an ssh session");
+        assert_eq!(logind_session_user(&desk.replace("CLASS=user", "CLASS=greeter")), None, "the login screen");
+        assert_eq!(logind_session_user(&desk.replace("UID=1000", "UID=0")), None);
+        assert_eq!(logind_session_user(&desk.replace("UID=1000", "UID=x")), None);
+        assert_eq!(logind_session_user(""), None);
+        // A key that only starts like another is not it.
+        assert_eq!(logind_session_user("UID=1000\nACTIVE_X=1\nCLASS=user\n"), None);
+    }
+
+    #[test]
+    fn local_displays_only() {
+        let env = |pairs: &[(&str, &str)]| pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<Vec<_>>();
+        assert!(has_local_display(&env(&[("DISPLAY", ":0")])));
+        assert!(has_local_display(&env(&[("WAYLAND_DISPLAY", "wayland-0")])));
+        assert!(!has_local_display(&env(&[("DISPLAY", "localhost:10.0")])), "ssh -X");
+        assert!(!has_local_display(&env(&[("DISPLAY", "")])));
+        assert!(!has_local_display(&env(&[("XAUTHORITY", "/x")])));
+    }
+
+    #[test]
+    fn icon_sizes() {
+        assert!(icon_size_acceptable(48, 48) && icon_size_acceptable(4096, 4096));
+        assert!(!icon_size_acceptable(0, 48) && !icon_size_acceptable(4097, 1));
+        assert!(!icon_size_acceptable(1_000_000, 2_000_000_000));
+    }
+
+    #[test]
+    fn frame_extents_cannot_overflow() {
+        assert_eq!(framed_geometry(100, 50, 800, 600, &[1, 1, 30, 1]), (99, 20, 802, 631));
+        assert_eq!(framed_geometry(100, 50, 800, 600, &[]), (100, 50, 800, 600));
+        assert_eq!(framed_geometry(100, 50, 800, 600, &[1, 2, 3]), (100, 50, 800, 600));
+        let hostile = framed_geometry(i32::MIN, i32::MAX, i32::MAX, i32::MAX, &[0x7fff_ffff, u32::MAX, 0x8000_0000, 7]);
+        assert_eq!(hostile, (i32::MIN, i32::MAX - 4096, i32::MAX, i32::MAX));
+    }
+
+    #[test]
+    fn key_codes_from_a_mapping() {
+        // Two symbols a key, first key code 8: key 8 is 'a'/'A', key 9 is Control_L, key 10 is 'c'/'C'.
+        let map = [0x61, 0x41, 0xffe3, 0, 0x63, 0x43];
+        assert_eq!(keycode_for(&map, 2, 8, 0xffe3), Some(9));
+        assert_eq!(keycode_for(&map, 2, 8, 0x43), Some(10));
+        assert_eq!(keycode_for(&map, 2, 8, 0x7a), None);
+        assert_eq!(keycode_for(&map, 0, 8, 0x61), None);
+        // A reply cut short, and a key code that would not fit.
+        assert_eq!(keycode_for(&map[..5], 2, 8, 0x63), Some(10));
+        assert_eq!(keycode_for(&map, 2, 254, 0x63), None);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
